@@ -9,6 +9,9 @@ Architecture:
 - Dynamic position sizing using Kelly Criterion
 - Adaptive risk management
 - Signal generation tailored to market regime
+- Market microstructure monitoring
+- Extreme event detection
+- Circuit breaker safety mechanisms
 
 Author: AI-Generated for Educational Purposes
 License: MIT
@@ -24,7 +27,11 @@ from .core import (
     DynamicRiskManager,
     SignalGenerator,
     SignalType,
-    SignalStrength
+    SignalStrength,
+    RegimeTransitionDetector,
+    LiquidityMonitor,
+    ExtremeEventDetector,
+    CircuitBreaker
 )
 from .config import StrategyConfig, get_default_config
 from .indicators import AdaptiveIndicators
@@ -39,9 +46,12 @@ class IntradayCryptoTrader(Strategy):
 
     Key Features:
     - Market regime detection (trending, mean-reverting, high/low volatility)
+    - Regime transition detection (Hamilton 1989)
     - Adaptive position sizing (Kelly Criterion, volatility-based)
     - Dynamic risk management (ATR-based stops, trailing stops)
-    - Regime-specific signal generation
+    - Market microstructure monitoring (Kyle 1985, Amihud 2002)
+    - Extreme event detection (Taleb 2007, Mandelbrot 1963)
+    - Circuit breaker safety mechanisms
     - Walk-forward optimization ready
     """
 
@@ -56,6 +66,8 @@ class IntradayCryptoTrader(Strategy):
             lookback_fast=self.config.regime_lookback_fast,
             lookback_slow=self.config.regime_lookback_slow
         )
+
+        self.transition_detector = RegimeTransitionDetector(lookback_period=10)
 
         self.position_sizer = AdaptivePositionSizer(
             base_risk_pct=self.config.base_risk_pct,
@@ -73,6 +85,25 @@ class IntradayCryptoTrader(Strategy):
         )
 
         self.signal_generator = SignalGenerator()
+
+        self.liquidity_monitor = LiquidityMonitor(
+            min_volume_percentile=20,
+            max_volume_spike=5.0,
+            max_volatility_spike=3.0
+        )
+
+        self.extreme_event_detector = ExtremeEventDetector(
+            sigma_threshold=4.0,
+            flash_crash_threshold=0.05,
+            volume_anomaly_threshold=10.0
+        )
+
+        self.circuit_breaker = CircuitBreaker(
+            daily_loss_limit_pct=0.05,  # 5% max daily loss
+            consecutive_loss_limit=5,
+            rapid_drawdown_pct=0.03,
+            cooldown_minutes=60
+        )
 
         # State tracking
         self.current_regime = None
@@ -108,11 +139,15 @@ class IntradayCryptoTrader(Strategy):
         """
         Called before each candle execution
 
-        Update regime detection and drawdown tracking
+        Update all monitoring systems
         """
+        # Update circuit breaker
+        self.circuit_breaker.update(self.balance, self.time)
+
         # Update regime less frequently (every 5 candles) to save computation
         if self.index % 5 == 0 or self.current_regime is None:
             self.current_regime = self.regime_detector.detect_regime(self.candles)
+            self.transition_detector.update(self.current_regime)
             self.last_regime_update = self.index
 
         # Update drawdown tracking
@@ -125,18 +160,42 @@ class IntradayCryptoTrader(Strategy):
         Returns:
             True if all conditions for long entry are met
         """
+        # SAFETY CHECK 1: Circuit breaker
+        breaker_status = self.circuit_breaker.check_breaker(self.balance, self.time)
+        if breaker_status['should_halt']:
+            return False
+
+        # SAFETY CHECK 2: Extreme events
+        is_extreme, event_details = self.extreme_event_detector.detect_extreme_event(self.candles)
+        if is_extreme:
+            # During extreme events, only allow if severity is low
+            if event_details['severity'] > 40:
+                return False
+
+        # SAFETY CHECK 3: Market quality (liquidity)
+        is_tradeable, quality_metrics = self.liquidity_monitor.check_market_quality(self.candles)
+        if not is_tradeable:
+            return False
+
+        # SAFETY CHECK 4: Regime transition
+        if self.transition_detector.should_avoid_new_positions():
+            return False
+
         # Check if we should trade in current regime
         if not self.regime_detector.should_trade_in_regime(self.current_regime):
             return False
 
-        # Check regime confidence
-        if self.current_regime['regime_confidence'] < self.hp['min_regime_confidence']:
+        # Check regime confidence (adjusted for transitions)
+        transition_multiplier = self.transition_detector.get_confidence_multiplier()
+        adjusted_confidence = self.current_regime['regime_confidence'] * transition_multiplier
+
+        if adjusted_confidence < self.hp['min_regime_confidence']:
             return False
 
         # Check if we're in defensive mode (too much drawdown)
         if self.risk_manager.is_defensive_mode():
             # Only trade with very high confidence in defensive mode
-            if self.current_regime['regime_confidence'] < 70:
+            if adjusted_confidence < 70:
                 return False
 
         # Generate signal
@@ -169,17 +228,40 @@ class IntradayCryptoTrader(Strategy):
         Returns:
             True if all conditions for short entry are met
         """
+        # SAFETY CHECK 1: Circuit breaker
+        breaker_status = self.circuit_breaker.check_breaker(self.balance, self.time)
+        if breaker_status['should_halt']:
+            return False
+
+        # SAFETY CHECK 2: Extreme events
+        is_extreme, event_details = self.extreme_event_detector.detect_extreme_event(self.candles)
+        if is_extreme:
+            if event_details['severity'] > 40:
+                return False
+
+        # SAFETY CHECK 3: Market quality
+        is_tradeable, quality_metrics = self.liquidity_monitor.check_market_quality(self.candles)
+        if not is_tradeable:
+            return False
+
+        # SAFETY CHECK 4: Regime transition
+        if self.transition_detector.should_avoid_new_positions():
+            return False
+
         # Check if we should trade in current regime
         if not self.regime_detector.should_trade_in_regime(self.current_regime):
             return False
 
-        # Check regime confidence
-        if self.current_regime['regime_confidence'] < self.hp['min_regime_confidence']:
+        # Check regime confidence (adjusted for transitions)
+        transition_multiplier = self.transition_detector.get_confidence_multiplier()
+        adjusted_confidence = self.current_regime['regime_confidence'] * transition_multiplier
+
+        if adjusted_confidence < self.hp['min_regime_confidence']:
             return False
 
         # Check if we're in defensive mode
         if self.risk_manager.is_defensive_mode():
-            if self.current_regime['regime_confidence'] < 70:
+            if adjusted_confidence < 70:
                 return False
 
         # Generate signal
@@ -211,7 +293,7 @@ class IntradayCryptoTrader(Strategy):
 
         Calculates adaptive position size and risk levels
         """
-        # Calculate adaptive position size
+        # Calculate base position size
         position_size = self.position_sizer.calculate_position_size(
             balance=self.balance,
             current_price=self.price,
@@ -220,9 +302,26 @@ class IntradayCryptoTrader(Strategy):
             fee_rate=self.fee_rate
         )
 
-        # Apply drawdown protection multiplier
+        # Apply multiple safety multipliers
+        # 1. Drawdown protection
         risk_multiplier = self.risk_manager.get_risk_adjusted_multiplier()
         position_size *= risk_multiplier
+
+        # 2. Liquidity adjustment
+        _, quality_metrics = self.liquidity_monitor.check_market_quality(self.candles)
+        liquidity_mult = self.liquidity_monitor.calculate_size_adjustment(quality_metrics)
+        position_size *= liquidity_mult
+
+        # 3. Extreme event protection
+        _, event_details = self.extreme_event_detector.detect_extreme_event(self.candles)
+        extreme_mult = self.extreme_event_detector.get_risk_multiplier(event_details)
+        position_size *= extreme_mult
+
+        # 4. Transition adjustment
+        transition_info = self.transition_detector.detect_transition()
+        if transition_info['is_transitioning']:
+            if transition_info['transition_probability'] > 60:
+                position_size *= 0.5  # Halve size during transitions
 
         # Convert to quantity
         qty = utils.size_to_qty(position_size, self.price, fee_rate=self.fee_rate)
@@ -257,7 +356,7 @@ class IntradayCryptoTrader(Strategy):
 
         Calculates adaptive position size and risk levels
         """
-        # Calculate adaptive position size
+        # Calculate base position size
         position_size = self.position_sizer.calculate_position_size(
             balance=self.balance,
             current_price=self.price,
@@ -266,9 +365,22 @@ class IntradayCryptoTrader(Strategy):
             fee_rate=self.fee_rate
         )
 
-        # Apply drawdown protection multiplier
+        # Apply multiple safety multipliers
         risk_multiplier = self.risk_manager.get_risk_adjusted_multiplier()
         position_size *= risk_multiplier
+
+        _, quality_metrics = self.liquidity_monitor.check_market_quality(self.candles)
+        liquidity_mult = self.liquidity_monitor.calculate_size_adjustment(quality_metrics)
+        position_size *= liquidity_mult
+
+        _, event_details = self.extreme_event_detector.detect_extreme_event(self.candles)
+        extreme_mult = self.extreme_event_detector.get_risk_multiplier(event_details)
+        position_size *= extreme_mult
+
+        transition_info = self.transition_detector.detect_transition()
+        if transition_info['is_transitioning']:
+            if transition_info['transition_probability'] > 60:
+                position_size *= 0.5
 
         # Convert to quantity
         qty = utils.size_to_qty(position_size, self.price, fee_rate=self.fee_rate)
@@ -302,12 +414,27 @@ class IntradayCryptoTrader(Strategy):
         Called every candle while position is open
 
         Implements:
+        - Emergency exit on extreme events
         - Trailing stop
         - Time-based exit
         - Signal reversal exit
         - Regime change exit
         """
         if self.position.is_close:
+            return
+
+        # CRITICAL: Check for extreme events requiring emergency exit
+        _, event_details = self.extreme_event_detector.detect_extreme_event(self.candles)
+        if self.extreme_event_detector.should_emergency_exit(event_details):
+            self.liquidate()
+            self.log(f"EMERGENCY EXIT: Extreme event detected - {event_details['recommended_action']}", log_type='info')
+            return
+
+        # Check circuit breaker
+        breaker_status = self.circuit_breaker.check_breaker(self.balance, self.time)
+        if breaker_status['should_halt']:
+            self.liquidate()
+            self.log(f"Circuit breaker triggered: {breaker_status['reason']}", log_type='info')
             return
 
         # Update trailing stop
@@ -352,7 +479,7 @@ class IntradayCryptoTrader(Strategy):
         """
         Called when position is closed
 
-        Update position sizer with trade results for Kelly calculation
+        Update systems with trade results
         """
         if self.trade:
             # Update position sizer with trade result
@@ -360,6 +487,10 @@ class IntradayCryptoTrader(Strategy):
                 trade_pnl=self.trade.pnl,
                 trade_pnl_pct=self.trade.pnl_percentage
             )
+
+            # Update circuit breaker
+            is_win = self.trade.pnl > 0
+            self.circuit_breaker.record_trade_result(is_win)
 
             # Log trade
             self.log(
@@ -375,7 +506,19 @@ class IntradayCryptoTrader(Strategy):
         Cancel if:
         - New candle formed
         - Regime changed significantly
+        - Extreme event detected
+        - Circuit breaker active
         """
+        # Check circuit breaker
+        breaker_status = self.circuit_breaker.check_breaker(self.balance, self.time)
+        if breaker_status['should_halt']:
+            return True
+
+        # Check extreme events
+        is_extreme, _ = self.extreme_event_detector.detect_extreme_event(self.candles)
+        if is_extreme:
+            return True
+
         return True
 
     def watch_list(self):
@@ -387,27 +530,42 @@ class IntradayCryptoTrader(Strategy):
         if self.current_regime is None:
             return []
 
-        # Get position sizer stats
+        # Get statistics from all systems
         ps_stats = self.position_sizer.get_statistics()
-
-        # Get risk manager stats
         rm_stats = self.risk_manager.get_statistics()
+        transition_stats = self.transition_detector.get_statistics()
+        liquidity_stats = self.liquidity_monitor.get_statistics(self.candles)
+        extreme_stats = self.extreme_event_detector.get_statistics(self.candles)
+        breaker_stats = self.circuit_breaker.get_statistics(self.balance, self.time)
 
         return [
             # Regime Information
             {'key': 'Regime', 'value': self.current_regime['primary_regime'].value},
             {'key': 'Volatility', 'value': self.current_regime['volatility_regime']},
-            {'key': 'Trend Strength', 'value': round(self.current_regime['trend_strength'], 1)},
-            {'key': 'MR Score', 'value': round(self.current_regime['mean_reversion_score'], 1)},
+            {'key': 'Trend Str', 'value': round(self.current_regime['trend_strength'], 1)},
             {'key': 'Confidence', 'value': round(self.current_regime['regime_confidence'], 1)},
+
+            # Transition State
+            {'key': 'Transitioning', 'value': 'YES' if transition_stats['is_transitioning'] else 'NO'},
+            {'key': 'Trans Prob', 'value': round(transition_stats['transition_probability'], 1)},
+
+            # Liquidity
+            {'key': 'Liquidity', 'value': liquidity_stats['quality_rating'].upper()},
+            {'key': 'Liq Score', 'value': round(liquidity_stats['liquidity_score'], 1)},
+
+            # Extreme Events
+            {'key': 'Extreme', 'value': 'YES' if extreme_stats['is_extreme_event'] else 'NO'},
+            {'key': 'Severity', 'value': round(extreme_stats['severity'], 1) if extreme_stats['is_extreme_event'] else 0},
+
+            # Circuit Breaker
+            {'key': 'Circuit', 'value': 'ACTIVE' if breaker_stats['is_active'] else 'OK'},
+            {'key': 'Consec Loss', 'value': breaker_stats['consecutive_losses']},
 
             # Position Sizing
             {'key': 'Win Rate', 'value': round(ps_stats['win_rate'] * 100, 1)},
-            {'key': 'Total Trades', 'value': ps_stats['total_trades']},
-            {'key': 'Kelly %', 'value': round(ps_stats['kelly_pct'] * 100, 1)},
+            {'key': 'Trades', 'value': ps_stats['total_trades']},
 
             # Risk Management
-            {'key': 'Drawdown %', 'value': round(rm_stats['current_drawdown_pct'], 2)},
-            {'key': 'Defensive Mode', 'value': 'YES' if rm_stats['defensive_mode'] else 'NO'},
-            {'key': 'Risk Mult', 'value': round(rm_stats['risk_multiplier'], 2)},
+            {'key': 'DD %', 'value': round(rm_stats['current_drawdown_pct'], 2)},
+            {'key': 'Defensive', 'value': 'YES' if rm_stats['defensive_mode'] else 'NO'},
         ]
